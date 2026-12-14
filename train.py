@@ -1,69 +1,33 @@
+import argparse
 import random
+import sys
+from collections import deque
+from pathlib import Path
+
 import numpy as np
 import torch
-import argparse
 
-from pathlib import Path
-from collections import deque
-
-from environment import ChessEnv
-from agent import DQNAgent
 from actions import decode_action
-
-from opponents import (
-    random_opponent,
-    heuristic_opponent,
-    greedy_opponent,
-    minimax_opponent,
-    neural_opponent,
-)
-
-DEVICE = (
-    "cuda" if torch.cuda.is_available()
-    else "mps" if torch.backends.mps.is_available()
-    else "cpu"
-)
+from agent import DEVICE, DQNAgent
+from environment import ChessEnv
+from opponents import greedy_opponent, minimax_opponent, random_opponent
+from train_value import run_pretraining, run_td_leaf
+from model import VALUE_MODELS
 
 SEED = 1
-random.seed(SEED)
-np.random.seed(SEED)
-torch.manual_seed(SEED)
-
-parser = argparse.ArgumentParser()
-parser.add_argument(
-    "--opponent",
-    type=str,
-    choices=["random", "heuristic", "greedy", "minimax", "neural"],
-    default="random",
-    help="Choose opponent difficulty level"
-)
-parser.add_argument("--mode", choices=["cold", "resume", "warm"], default="cold")
-parser.add_argument("--episodes", type=int, default=2000)
-parser.add_argument("--epsilon", type=float, default=0.3)
-parser.add_argument("--reward-scale", type=float, default=1.0, help="Multiplier applied to rewards stored in replay")
-args = parser.parse_args()
-
-N_EPISODES = args.episodes
 SAVE_FREQ = 100
-
-# "cold", "resume" or "warm"
-TRAIN_MODE = args.mode
-
 CHECKPOINT_PATH = Path("checkpoints/latest.pt")
-REANNEAL_EPSILON = args.epsilon
 
 
-def initialize_agent():
-    agent = DQNAgent(
-        device=DEVICE,
-    )
-    if TRAIN_MODE == "resume":
+def initialize_agent(mode, epsilon):
+    agent = DQNAgent(device=DEVICE)
+    if mode == "resume":
         agent.load(CHECKPOINT_PATH, resume=True)
 
-    elif TRAIN_MODE == "warm":
-        agent.load(CHECKPOINT_PATH, resume=False, epsilon=REANNEAL_EPSILON)
+    elif mode == "warm":
+        agent.load(CHECKPOINT_PATH, resume=False, epsilon=epsilon)
 
-    elif TRAIN_MODE != "cold":
+    elif mode != "cold":
         raise ValueError("Invalid training mode")
     return agent
 
@@ -80,7 +44,7 @@ def select_opponent_action(board, opponent):
         return greedy_opponent(board)
 
     elif opponent == "minimax":
-        raise NotImplementedError("Not implemented yet!")
+        return minimax_opponent(board, depth=2)
 
     elif opponent == "neural":
         raise NotImplementedError("Not implemented yet!")
@@ -154,18 +118,22 @@ def train_episode(env, agent, opponent, reward_scale: float=1.0):
     }
 
 
-def train():
+def train_dqn(args):
+    random.seed(SEED)
+    np.random.seed(SEED)
+    torch.manual_seed(SEED)
+
     CHECKPOINT_PATH.parent.mkdir(parents=True, exist_ok=True)
     env = ChessEnv()
-    agent = initialize_agent()
+    agent = initialize_agent(args.mode, args.epsilon)
 
     recent_results = deque(maxlen=50)
 
     print(f"Device : {DEVICE}")
-    print(f"Training mode: {TRAIN_MODE}")
+    print(f"Training mode: {args.mode}")
     print(f"Opponent: {args.opponent}")
 
-    for episode in range(1, N_EPISODES + 1):
+    for episode in range(1, args.episodes + 1):
         metrics = train_episode(env, agent, args.opponent, args.reward_scale)
         recent_results.append(metrics["result"])
 
@@ -180,7 +148,7 @@ def train():
         )
 
         print(
-            f"Episode: {episode}/{N_EPISODES} | "
+            f"Episode: {episode}/{args.episodes} | "
             f"Result: {metrics['result']} | "
             f"Reward: {metrics['reward']:.2f} | "
             f"Loss: {loss_str} | "
@@ -202,5 +170,61 @@ def train():
     print("Training completed.")
 
 
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    # Keep the original flags usable without a subcommand.
+    if not argv or (argv[0].startswith("-") and argv[0] not in ("-h", "--help")):
+        argv = ["dqn", *argv]
+
+    parser = argparse.ArgumentParser(description="Train a chess agent or value model.")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    dqn = commands.add_parser("dqn", help="Train the action-value DQN")
+    dqn.add_argument(
+        "--opponent",
+        choices=["random", "heuristic", "greedy", "minimax", "neural"],
+        default="random",
+    )
+    dqn.add_argument("--mode", choices=["cold", "resume", "warm"], default="cold")
+    dqn.add_argument("--episodes", type=int, default=2000)
+    dqn.add_argument("--epsilon", type=float, default=0.3)
+    dqn.add_argument(
+        "--reward-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier applied to rewards stored in replay",
+    )
+
+    pretrain = commands.add_parser("pretrain-value", help="Fit the canonical value CNN to material")
+    pretrain.add_argument("--output", type=Path, default=Path("value_material_canonical.pt"))
+
+    td_leaf = commands.add_parser("td-leaf", help="Train a pretrained value CNN with self-play")
+    td_leaf.add_argument("--from-material", type=Path, required=True)
+    td_leaf.add_argument("--output", type=Path, default=Path("value_td_leaf_canonical.pt"))
+    td_leaf.add_argument("--depth", type=int, default=2)
+    td_leaf.add_argument("--iterations", type=int, default=50)
+    td_leaf.add_argument("--workers", type=int, default=1)
+    pretrain.add_argument("--architecture", choices=VALUE_MODELS, default="cnn")
+    td_leaf.add_argument("--architecture", choices=VALUE_MODELS)
+
+    args = parser.parse_args(argv)
+    if args.command == "dqn":
+        train_dqn(args)
+    elif args.command == "pretrain-value":
+        run_pretraining(args.output, architecture=args.architecture)
+    else:
+        try:
+            run_td_leaf(
+                args.from_material,
+                args.output,
+                depth=args.depth,
+                iterations=args.iterations,
+                workers=args.workers,
+                architecture=args.architecture,
+            )
+        except ValueError as exc:
+            td_leaf.error(str(exc))
+
+
 if __name__ == "__main__":
-    train()
+    main()
