@@ -2,3 +2,4 @@
 **pycache**
 weights/
 checkpoints/
+/value_*.pt
