@@ -1,10 +1,9 @@
 import chess
-from opponents import greedy_opponent
+from environment import encode_board
 
 board = chess.Board()
-for move in ("f3", "e5", "g4"):
-    board.push_san(move)
+assert encode_board(board).shape == (20, 8, 8)
+assert encode_board(board)[12, 0, 0] == 1  # White to move
 
-before = board.fen(), tuple(board.move_stack)
-assert greedy_opponent(board) == chess.Move.from_uci("d8h4")
-assert (board.fen(), tuple(board.move_stack)) == before
+board.push_san("e4")
+assert encode_board(board)[12, 0, 0] == 0  # Black to move
