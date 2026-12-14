@@ -1,11 +1,12 @@
 import random
 import chess
 from environment import material_balance
+from search_engine import minimax
 
-def random_opponent(board):
-    return random.choice(list(board.legal_moves))
+def random_opponent(board, *, rng=random):
+    return rng.choice(list(board.legal_moves))
 
-def greedy_opponent(board):
+def greedy_opponent(board, *, rng=random):
     legal_moves = list(board.legal_moves)
     if not legal_moves:
         raise ValueError("No legal moves available.")
@@ -30,14 +31,14 @@ def greedy_opponent(board):
         elif score == best_score:
             best_moves.append(move)
 
-    return random.choice(best_moves)
+    return rng.choice(best_moves)
     ...
 
 def heuristic_opponent(board):
     ...
 
 def minimax_opponent(board, depth=2):
-    ...
+    return minimax(board, depth)
 
 def neural_opponent(board, model):
     ...
