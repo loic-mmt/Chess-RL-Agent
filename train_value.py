@@ -12,6 +12,7 @@ from io import BytesIO
 from itertools import repeat
 from multiprocessing import get_context
 
+from tqdm import tqdm
 
 from environment import encode_canonical_board, side_to_move_sign
 from model import ChessValueCNN, evaluate_white_value, build_value_model
@@ -37,6 +38,7 @@ def sample_starts(count, rng):
 def fit(model, optimizer, examples, rng):
     model.train()
     rng.shuffle(examples)
+    total_loss = 0.0
 
     for start in range(0, len(examples), 64):
         states, targets = zip(*examples[start:start + 64])
@@ -47,6 +49,9 @@ def fit(model, optimizer, examples, rng):
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
+        total_loss += loss.item() * len(targets)
+
+    return total_loss / len(examples) if examples else None
 
 
 @torch.inference_mode()
@@ -75,6 +80,7 @@ def collect(model, start, depth=2, plies=4, trace_decay=0.0):
     With 0.7, it also learns from later scores.
     A rollout that reaches its ply limit uses one extra search for its final target.
     A game that actually ends uses the exact outcome. Terminal leaves already have exact scores, so they supply targets without becoming CNN training inputs.
+    Return the examples and the White-relative outcome, or None for a capped rollout.
     """
     def evaluate(board):
         return evaluate_white_value(model, board)
@@ -93,6 +99,7 @@ def collect(model, start, depth=2, plies=4, trace_decay=0.0):
             target = end
             break
     else:
+        end = None
         _, target, _ = search(board, depth, evaluate)
 
     examples = []
@@ -101,7 +108,7 @@ def collect(model, start, depth=2, plies=4, trace_decay=0.0):
             examples.append((state, leaf_sign * target))
         target = (1 - trace_decay) * score + trace_decay * target
 
-    return examples
+    return examples, end
 
 
 def init_rollout_worker():
@@ -129,8 +136,10 @@ def train_td_leaf(model, optimizer, rng, *, output, depth, iterations, workers: 
     )
 
     # reuse the same process for the whole run
-    with pool_context as pool:
-        for iteration in range(1, iterations + 1):
+    with pool_context as pool, tqdm(
+        range(1, iterations + 1), desc="TD-Leaf", unit="iter", miniters=1, mininterval=0,
+    ) as progress:
+        for iteration in progress:
             model.eval()
             boards = rng.sample(starts, 8)
 
@@ -149,13 +158,26 @@ def train_td_leaf(model, optimizer, rng, *, output, depth, iterations, workers: 
 
             # map returns the batches in board order. Finish collecting
             # all of them before changing the model.
-            examples = [example for batch in batches for example in batch]
-            fit(model, optimizer, examples, rng)
-            print(
-                f"TD-Leaf {iteration}/{iterations} | {len(examples)} examples",
-                flush=True,
+            rollouts = list(batches)
+            examples = [example for batch, _ in rollouts for example in batch]
+            loss = fit(model, optimizer, examples, rng)
+
+            rewards = [result for _, result in rollouts if result is not None]
+            reward = f"{sum(rewards) / len(rewards):+.3f}" if rewards else "N/A"
+            abs_target = (
+                f"{sum(abs(target) for _, target in examples) / len(examples):.3f}"
+                if examples else "N/A"
             )
-            if iteration // 5 : torch.save(model.state_dict(), output)
+            progress.set_postfix(
+                examples=len(examples),
+                loss=f"{loss:.5f}" if loss is not None else "N/A",
+                finished=f"{len(rewards)}/{len(rollouts)}",
+                reward_white=reward,
+                mean_abs_target=abs_target,
+                refresh=False,
+            )
+            if iteration // 5:
+                torch.save(model.state_dict(), output)
 
     torch.save(model.state_dict(), output)
     print(f"Saved {output}")
@@ -212,7 +234,7 @@ def run_pretraining(output, *, architecture="cnn"):
     print(f"Always-zero baseline MAE: {zero_mae:.5f}")
 
     best_mae = float("inf")
-    for epoch in range(1, 16):
+    for epoch in range(1, 31):
         fit(model, optimizer, material_examples, rng)
         mae, accuracy = material_metrics(
             model, validation_states, validation_targets
